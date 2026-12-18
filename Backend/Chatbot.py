@@ -1,12 +1,13 @@
 
-from flask import Blueprint, request, jsonify
+import os
 import requests
+from flask import Blueprint, request, jsonify
 
 chatbot_bp = Blueprint("chatbot", __name__)
 
-# Ollama configuration
-OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
-MODEL = "llama3.2:3b"
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+MODEL = "openrouter/free"
 
 SYSTEM_PROMPT = """
 You are Achievo AI, a friendly and intelligent learning assistant.
@@ -43,13 +44,15 @@ Be encouraging, respectful and practical.
 @chatbot_bp.route("/chat", methods=["POST"])
 def chat():
     try:
+        if not OPENROUTER_API_KEY:
+            raise ValueError("OPENROUTER_API_KEY is not configured.")
+
         data = request.get_json(silent=True) or {}
         messages = data.get("messages", [])
 
         if not isinstance(messages, list) or not messages:
             return jsonify({"error": "Please send a message."}), 400
 
-        # Validate and limit conversation history
         safe_messages = []
 
         for message in messages[-20:]:
@@ -73,46 +76,44 @@ def chat():
         if not safe_messages or safe_messages[-1]["role"] != "user":
             return jsonify({"error": "A user message is required."}), 400
 
-        payload = {
-            "model": MODEL,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": SYSTEM_PROMPT
-                },
-                *safe_messages
-            ],
-            "stream": False,
-            "options": {
-                "temperature": 0.7
-            }
-        }
-
         response = requests.post(
-            OLLAMA_URL,
-            json=payload,
-            timeout=300
+            OPENROUTER_URL,
+            headers={
+                "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+                "Content-Type": "application/json",
+                "X-Title": "Achievo"
+            },
+            json={
+                "model": MODEL,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": SYSTEM_PROMPT
+                    },
+                    *safe_messages
+                ],
+                "temperature": 0.7,
+                "max_tokens": 2000
+            },
+            timeout=180
         )
 
         response.raise_for_status()
 
         result = response.json()
-        answer = result.get("message", {}).get("content", "").strip()
+        answer = result.get("choices", [{}])[0].get(
+            "message", {}
+        ).get("content", "")
 
-        if not answer:
+        if not isinstance(answer, str) or not answer.strip():
             return jsonify({
                 "error": "The AI returned an empty response."
             }), 502
 
         return jsonify({
-            "answer": answer,
+            "answer": answer.strip(),
             "model": MODEL
         }), 200
-
-    except requests.exceptions.ConnectionError:
-        return jsonify({
-            "error": "Ollama is not running. Open Ollama and try again."
-        }), 503
 
     except requests.exceptions.Timeout:
         return jsonify({
@@ -120,8 +121,9 @@ def chat():
         }), 504
 
     except requests.exceptions.RequestException as error:
+        print("OpenRouter request error:", error)
         return jsonify({
-            "error": f"Ollama request failed: {str(error)}"
+            "error": "AI service is temporarily unavailable. Please try again."
         }), 502
 
     except Exception as error:

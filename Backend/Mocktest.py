@@ -14,11 +14,7 @@ OPENROUTER_MODEL = "openrouter/free"
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 mock_bp = Blueprint("mocktest", __name__)
 
-OLLAMA_URL = os.getenv(
-    "OLLAMA_URL",
-    "http://127.0.0.1:11434/api/chat"
-)
-MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:3b")
+
 
 QUESTIONS_PER_LEVEL = 10
 TOTAL_LEVELS = 10

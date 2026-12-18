@@ -145,21 +145,14 @@ app.register_blueprint(mock_bp)
 
 
 # ==========================================
-# OLLAMA CONFIGURATION
+# OPENROUTER CONFIGURATION
 # ==========================================
 
-OLLAMA_URL = os.getenv(
-    "OLLAMA_URL",
-    "http://127.0.0.1:11434/api/chat"
-)
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
-OLLAMA_TAGS_URL = os.getenv(
-    "OLLAMA_TAGS_URL",
-    "http://127.0.0.1:11434/api/tags"
-)
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 
-MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:3b")
-
+MODEL = "openrouter/free"
 
 # ==========================================
 # AI SYSTEM PROMPT
@@ -224,13 +217,21 @@ def unauthorized_response():
 
 
 def call_ollama(messages, username):
+    if not OPENROUTER_API_KEY:
+        raise ValueError("OPENROUTER_API_KEY is not configured.")
+
     personalized_prompt = (
         SYSTEM_PROMPT
         + f"\n\nThe logged-in user's account name is {username}."
     )
 
     response = requests.post(
-        OLLAMA_URL,
+        OPENROUTER_URL,
+        headers={
+            "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+            "Content-Type": "application/json",
+            "X-Title": "Achievo"
+        },
         json={
             "model": MODEL,
             "messages": [
@@ -240,7 +241,8 @@ def call_ollama(messages, username):
                 },
                 *messages
             ],
-            "stream": False
+            "temperature": 0.7,
+            "max_tokens": 2000
         },
         timeout=180
     )
@@ -248,16 +250,17 @@ def call_ollama(messages, username):
     response.raise_for_status()
 
     result = response.json()
-    answer = result.get("message", {}).get("content")
+    answer = result.get("choices", [{}])[0].get(
+        "message", {}
+    ).get("content")
 
     if not isinstance(answer, str) or not answer.strip():
-        raise ValueError("Ollama returned an empty response.")
+        raise ValueError("OpenRouter returned an empty response.")
 
     return answer.strip()
 
-
 def extract_json(text):
-    """Extract JSON from an Ollama response, including fenced JSON."""
+    """	Extract JSON from an AI response, including fenced JSON."""
 
     text = text.strip()
 
@@ -610,7 +613,7 @@ Rules:
 
     except requests.exceptions.ConnectionError:
         connection.rollback()
-        return jsonify({"error": "Ollama is not running. Start Ollama first."}), 503
+        return jsonify({"error": "AI service is temporarily unreachable. Please try again."}), 503
 
     except requests.exceptions.Timeout:
         connection.rollback()
@@ -795,7 +798,7 @@ Rules:
 
     except requests.exceptions.ConnectionError:
         connection.rollback()
-        return jsonify({"error": "Ollama is not running. Start Ollama first."}), 503
+        return jsonify({"error": "AI service is temporarily unreachable. Please try again."}), 503
 
     except requests.exceptions.Timeout:
         connection.rollback()
@@ -1469,7 +1472,7 @@ def send_chat_message(conversation_id):
 
     except requests.exceptions.ConnectionError:
         connection.rollback()
-        return jsonify({"error": "Ollama is not running. Please start Ollama."}), 503
+        return jsonify({"error": "AI service is temporarily unreachable. Please try again."}), 503
 
     except requests.exceptions.Timeout:
         connection.rollback()
@@ -1477,8 +1480,8 @@ def send_chat_message(conversation_id):
 
     except requests.exceptions.HTTPError as error:
         connection.rollback()
-        print("Ollama HTTP error:", error)
-        return jsonify({"error": "Ollama returned an error. Check your model."}), 502
+        print("OpenRouter HTTP error:", error)
+        return jsonify({"error": "AI service returned an error. Please try again.."}), 502
 
     except Exception as error:
         connection.rollback()
@@ -1576,7 +1579,7 @@ def chat():
         return jsonify({"answer": answer, "model": MODEL}), 200
 
     except requests.exceptions.ConnectionError:
-        return jsonify({"error": "Ollama is not running."}), 503
+        return jsonify({"error": "AI service is temporarily unreachable. Please try again."}), 503
 
     except requests.exceptions.Timeout:
         return jsonify({"error": "AI response timed out."}), 504
