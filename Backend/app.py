@@ -244,7 +244,7 @@ def call_ollama(messages, username):
             "temperature": 0.7,
             "max_tokens": 2000
         },
-        timeout=180
+        timeout=60
     )
 
     response.raise_for_status()
@@ -2089,10 +2089,10 @@ def get_analytics():
 
         mock_tests = [
             dict(row) for row in connection.execute("""
-                SELECT
-                    id, user_id, topic, level, score,
-                    correct_answers, total_questions, answers, created_at
-            git diff -- Backend/app.py Backend/Mocktest.py    FROM mock_attempts
+                            SELECT
+                id, user_id, topic, level, score,
+                correct_answers, total_questions, answers, created_at
+            FROM mock_attempts
                 WHERE user_id = %s
                 ORDER BY created_at ASC
             """, (user_id,)).fetchall()
