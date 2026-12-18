@@ -1,7 +1,7 @@
 
 import json
+import os
 import re
-import sqlite3
 import uuid
 from contextlib import contextmanager
 
@@ -12,8 +12,11 @@ from database import get_db_connection
 
 mock_bp = Blueprint("mocktest", __name__)
 
-OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
-MODEL = "llama3.2:3b"
+OLLAMA_URL = os.getenv(
+    "OLLAMA_URL",
+    "http://127.0.0.1:11434/api/chat"
+)
+MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:3b")
 
 QUESTIONS_PER_LEVEL = 10
 TOTAL_LEVELS = 10
@@ -54,7 +57,6 @@ def get_db():
 # -----------------------------------------
 
 def get_current_user_id():
-    """Never trust a user ID supplied by the frontend."""
     user_id = session.get("user_id")
 
     if not user_id:
@@ -213,14 +215,19 @@ Return this exact JSON structure:
     return valid_questions[:QUESTIONS_PER_LEVEL]
 
 
+# -----------------------------------------
+# ENSURE QUESTIONS EXIST
+# -----------------------------------------
+
 def ensure_questions(topic, level):
+
     with get_db() as db:
         rows = db.execute(
             """
             SELECT * FROM questions
-            WHERE topic = ? AND level = ?
+            WHERE topic = %s AND level = %s
             ORDER BY id
-            LIMIT ?
+            LIMIT %s
             """,
             (topic, level, QUESTIONS_PER_LEVEL)
         ).fetchall()
@@ -232,13 +239,13 @@ def ensure_questions(topic, level):
     difficulty = get_difficulty(level)
 
     with get_db() as db:
-        # Add generated questions without deleting existing questions.
+
         for item in generated:
             db.execute(
                 """
                 INSERT INTO questions
                 (topic, level, difficulty, question, options, answer, explanation)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     topic,
@@ -254,9 +261,9 @@ def ensure_questions(topic, level):
         rows = db.execute(
             """
             SELECT * FROM questions
-            WHERE topic = ? AND level = ?
+            WHERE topic = %s AND level = %s
             ORDER BY id DESC
-            LIMIT ?
+            LIMIT %s
             """,
             (topic, level, QUESTIONS_PER_LEVEL)
         ).fetchall()
@@ -281,7 +288,7 @@ def get_unlocked_level(db, user_id, topic):
         """
         SELECT unlocked_level
         FROM mock_progress
-        WHERE user_id = ? AND topic = ?
+        WHERE user_id = %s AND topic = %s
         """,
         (user_id, topic)
     ).fetchone()
@@ -294,12 +301,16 @@ def get_best_score(db, user_id, topic, level):
         """
         SELECT MAX(score) AS best_score
         FROM mock_attempts
-        WHERE user_id = ? AND topic = ? AND level = ?
+        WHERE user_id = %s AND topic = %s AND level = %s
         """,
         (user_id, topic, level)
     ).fetchone()
 
-    return row["best_score"] if row and row["best_score"] is not None else None
+    return (
+        row["best_score"]
+        if row and row["best_score"] is not None
+        else None
+    )
 
 
 # -----------------------------------------
@@ -340,7 +351,7 @@ def get_progress():
                        MAX(score) AS best_score,
                        COUNT(*) AS attempts
                 FROM mock_attempts
-                WHERE user_id = ? AND topic = ?
+                WHERE user_id = %s AND topic = %s
                 GROUP BY level
                 """,
                 (user_id, topic)
@@ -401,7 +412,6 @@ def start_test():
                     "error": "This level is locked. Complete the previous level first."
                 }), 403
 
-            # A level already passed cannot be attempted again.
             if level < unlocked:
                 return jsonify({
                     "error": "You have already passed this level.",
@@ -427,7 +437,7 @@ def start_test():
                 """
                 INSERT INTO mock_tests
                 (id, user_id, topic, level, question_ids)
-                VALUES (?, ?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s, %s)
                 """,
                 (
                     test_id,
@@ -449,7 +459,7 @@ def start_test():
 
     except requests.exceptions.ConnectionError:
         return jsonify({
-            "error": "Ollama is not running. Start Ollama and try again."
+            "error": "Ollama is not running or is unreachable."
         }), 503
 
     except requests.exceptions.Timeout:
@@ -490,7 +500,8 @@ def submit_test():
                 """
                 SELECT *
                 FROM mock_tests
-                WHERE id = ? AND user_id = ?
+                WHERE id = %s AND user_id = %s
+                FOR UPDATE
                 """,
                 (test_id, user_id)
             ).fetchone()
@@ -544,7 +555,7 @@ def submit_test():
                     "error": "Answers do not match this test."
                 }), 400
 
-            placeholders = ",".join("?" for _ in question_ids)
+            placeholders = ",".join("%s" for _ in question_ids)
 
             rows = db.execute(
                 f"""
@@ -552,7 +563,7 @@ def submit_test():
                 FROM questions
                 WHERE id IN ({placeholders})
                 """,
-                question_ids
+                tuple(question_ids)
             ).fetchall()
 
             question_map = {
@@ -605,13 +616,12 @@ def submit_test():
             if passed and level == unlocked and unlocked < TOTAL_LEVELS:
                 new_unlocked = unlocked + 1
 
-            # Save a separate record for every attempt.
             db.execute(
                 """
                 INSERT INTO mock_attempts
                 (user_id, topic, level, score, correct_answers,
                  total_questions, answers)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     user_id,
@@ -624,13 +634,12 @@ def submit_test():
                 )
             )
 
-            # Keep the existing summary table updated too.
             db.execute(
                 """
                 INSERT INTO mock_test_attempts
                 (user_id, test_id, topic, level, score,
                  total_questions, correct_answers, passed)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     user_id,
@@ -644,29 +653,29 @@ def submit_test():
                 )
             )
 
-            # Mark this test as submitted exactly once.
             updated = db.execute(
                 """
                 UPDATE mock_tests
                 SET submitted = 1
-                WHERE id = ? AND user_id = ? AND submitted = 0
+                WHERE id = %s AND user_id = %s AND submitted = 0
                 """,
                 (test_id, user_id)
             )
 
             if updated.rowcount != 1:
-                return jsonify({
-                    "error": "This test was already submitted."
-                }), 409
+                raise RuntimeError("Test submission could not be completed.")
 
             db.execute(
                 """
                 INSERT INTO mock_progress
                 (user_id, topic, unlocked_level)
-                VALUES (?, ?, ?)
+                VALUES (%s, %s, %s)
                 ON CONFLICT(user_id, topic)
                 DO UPDATE SET unlocked_level =
-                    MAX(unlocked_level, excluded.unlocked_level)
+                    GREATEST(
+                        mock_progress.unlocked_level,
+                        EXCLUDED.unlocked_level
+                    )
                 """,
                 (user_id, topic, new_unlocked)
             )
@@ -712,7 +721,7 @@ def get_history():
             SELECT id, topic, level, score, correct_answers,
                    total_questions, created_at
             FROM mock_attempts
-            WHERE user_id = ?
+            WHERE user_id = %s
             ORDER BY id DESC
             LIMIT 100
             """,

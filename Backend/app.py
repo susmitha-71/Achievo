@@ -1,6 +1,7 @@
 
 import os
 import uuid
+import json
 import requests
 
 from datetime import timedelta
@@ -18,27 +19,40 @@ from Mocktest import mock_bp
 
 app = Flask(__name__)
 
-app.config["SECRET_KEY"] = os.environ.get(
-    "ACHIEVO_SECRET_KEY",
-    "achievo-development-secret-change-before-deployment"
-)
+IS_PRODUCTION = os.getenv("RENDER") == "true" or os.getenv("FLASK_ENV") == "production"
+
+secret_key = os.getenv("ACHIEVO_SECRET_KEY")
+
+if IS_PRODUCTION and not secret_key:
+    raise RuntimeError("ACHIEVO_SECRET_KEY must be configured in production.")
+
+app.config["SECRET_KEY"] = secret_key or "achievo-local-development-secret"
 
 app.config["SESSION_COOKIE_HTTPONLY"] = True
-app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-app.config["SESSION_COOKIE_SECURE"] = False
+app.config["SESSION_COOKIE_SAMESITE"] = "None" if IS_PRODUCTION else "Lax"
+app.config["SESSION_COOKIE_SECURE"] = IS_PRODUCTION
 app.config["SESSION_COOKIE_NAME"] = "achievo_session"
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
 
+allowed_origins = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173"
+]
+
+configured_origins = os.getenv("CORS_ORIGINS", "")
+frontend_url = os.getenv("FRONTEND_URL", "")
+
+for origin in configured_origins.split(","):
+    origin = origin.strip()
+    if origin and origin not in allowed_origins:
+        allowed_origins.append(origin)
+
+if frontend_url.strip() and frontend_url.strip() not in allowed_origins:
+    allowed_origins.append(frontend_url.strip())
+
 CORS(
     app,
-    resources={
-        r"/*": {
-            "origins": [
-                "http://localhost:5173",
-                "http://127.0.0.1:5173"
-            ]
-        }
-    },
+    resources={r"/*": {"origins": allowed_origins}},
     supports_credentials=True
 )
 
@@ -49,55 +63,78 @@ CORS(
 
 init_db()
 
-# ==========================================
-# Profile DATABASE MIGRATION
-# ==========================================
 
 def migrate_profile_database():
     connection = get_db_connection()
 
     try:
-        user_columns = [
-            row["name"]
-            for row in connection.execute(
-                "PRAGMA table_info(users)"
-            ).fetchall()
-        ]
+        connection.execute("""
+            ALTER TABLE users
+            ADD COLUMN IF NOT EXISTS bio TEXT DEFAULT ''
+        """)
 
-        if "bio" not in user_columns:
-            connection.execute(
-                "ALTER TABLE users ADD COLUMN bio TEXT DEFAULT ''"
-            )
+        connection.execute("""
+            ALTER TABLE users
+            ADD COLUMN IF NOT EXISTS avatar TEXT DEFAULT ''
+        """)
 
-        if "avatar" not in user_columns:
-            connection.execute(
-                "ALTER TABLE users ADD COLUMN avatar TEXT DEFAULT ''"
-            )
-
-        achievement_columns = [
-            row["name"]
-            for row in connection.execute(
-                "PRAGMA table_info(achievements)"
-            ).fetchall()
-        ]
-
-        if "category" not in achievement_columns:
-            connection.execute(
-                "ALTER TABLE achievements ADD COLUMN category TEXT DEFAULT 'General'"
-            )
+        connection.execute("""
+            ALTER TABLE achievements
+            ADD COLUMN IF NOT EXISTS category TEXT DEFAULT 'General'
+        """)
 
         connection.commit()
 
     except Exception as error:
         connection.rollback()
-        print("profile migration error:", error)
+        print("Profile migration error:", error)
         raise
 
     finally:
         connection.close()
 
 
+def ensure_interview_columns(connection):
+    """Safely add interview detail columns to PostgreSQL."""
+
+    connection.execute("""
+        ALTER TABLE interview_sessions
+        ADD COLUMN IF NOT EXISTS questions TEXT DEFAULT '[]'
+    """)
+
+    connection.execute("""
+        ALTER TABLE interview_sessions
+        ADD COLUMN IF NOT EXISTS answers TEXT DEFAULT '[]'
+    """)
+
+    connection.execute("""
+        ALTER TABLE interview_sessions
+        ADD COLUMN IF NOT EXISTS review TEXT DEFAULT '[]'
+    """)
+
+    connection.execute("""
+        ALTER TABLE interview_sessions
+        ADD COLUMN IF NOT EXISTS strengths TEXT DEFAULT '[]'
+    """)
+
+    connection.execute("""
+        ALTER TABLE interview_sessions
+        ADD COLUMN IF NOT EXISTS improvements TEXT DEFAULT '[]'
+    """)
+
+    connection.execute("""
+        ALTER TABLE interview_sessions
+        ADD COLUMN IF NOT EXISTS feedback TEXT DEFAULT ''
+    """)
+
+    connection.execute("""
+        ALTER TABLE interview_sessions
+        ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'completed'
+    """)
+
+
 migrate_profile_database()
+
 
 # ==========================================
 # BLUEPRINTS
@@ -110,10 +147,17 @@ app.register_blueprint(mock_bp)
 # OLLAMA CONFIGURATION
 # ==========================================
 
-OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
-OLLAMA_TAGS_URL = "http://127.0.0.1:11434/api/tags"
+OLLAMA_URL = os.getenv(
+    "OLLAMA_URL",
+    "http://127.0.0.1:11434/api/chat"
+)
 
-MODEL = "llama3.2:3b"
+OLLAMA_TAGS_URL = os.getenv(
+    "OLLAMA_TAGS_URL",
+    "http://127.0.0.1:11434/api/tags"
+)
+
+MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:3b")
 
 
 # ==========================================
@@ -154,8 +198,8 @@ def get_user_data(user):
         "username": user["username"],
         "name": user["username"],
         "email": user["email"],
-        "bio": user["bio"] or "",
-        "avatar": user["avatar"] or ""
+        "bio": user.get("bio") or "",
+        "avatar": user.get("avatar") or ""
     }
 
 
@@ -168,221 +212,17 @@ def get_logged_in_user(connection):
     return connection.execute("""
         SELECT user_id, username, email, bio, avatar
         FROM users
-        WHERE user_id = ?
+        WHERE user_id = %s
     """, (user_id,)).fetchone()
 
 
-# ==========================================
-# STUDY PLANNER API
-# ==========================================
-
-@app.route("/api/planner/tasks", methods=["GET"])
-def get_planner_tasks():
-    connection = get_db_connection()
-
-    try:
-        user = get_logged_in_user(connection)
-
-        if not user:
-            return jsonify({"error": "Please login first."}), 401
-
-        rows = connection.execute("""
-            SELECT id, title, description, subject, task_date,
-                   start_time, end_time, priority, status, created_at
-            FROM study_tasks
-            WHERE user_id = ?
-            ORDER BY task_date ASC, start_time ASC
-        """, (user["user_id"],)).fetchall()
-
-        return jsonify({
-            "tasks": [dict(row) for row in rows]
-        }), 200
-
-    except Exception as e:
-        print("Planner GET error:", e)
-        return jsonify({"error": "Unable to load planner tasks."}), 500
-
-    finally:
-        connection.close()
-
-
-@app.route("/api/planner/tasks", methods=["POST"])
-def add_planner_task():
-    connection = get_db_connection()
-
-    try:
-        user = get_logged_in_user(connection)
-
-        if not user:
-            return jsonify({"error": "Please login first."}), 401
-
-        data = request.get_json(silent=True) or {}
-
-        title = (data.get("title") or "").strip()
-
-        if not title:
-            return jsonify({"error": "Task title is required."}), 400
-
-        cursor = connection.execute("""
-            INSERT INTO study_tasks
-            (user_id, title, description, subject, task_date,
-             start_time, end_time, priority, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            user["user_id"],
-            title,
-            data.get("description", ""),
-            data.get("subject", ""),
-            data.get("task_date"),
-            data.get("start_time"),
-            data.get("end_time"),
-            data.get("priority", "Medium"),
-            data.get("status", "Pending")
-        ))
-
-        connection.commit()
-
-        task = connection.execute("""
-            SELECT * FROM study_tasks
-            WHERE id = ? AND user_id = ?
-        """, (cursor.lastrowid, user["user_id"])).fetchone()
-
-        return jsonify({
-            "message": "Task added successfully.",
-            "task": dict(task)
-        }), 201
-
-    except Exception as e:
-        connection.rollback()
-        print("Planner POST error:", e)
-        return jsonify({"error": "Unable to add task."}), 500
-
-    finally:
-        connection.close()
-
-
-@app.route("/api/planner/tasks/<int:task_id>", methods=["PUT"])
-def update_planner_task(task_id):
-    connection = get_db_connection()
-
-    try:
-        user = get_logged_in_user(connection)
-
-        if not user:
-            return jsonify({"error": "Please login first."}), 401
-
-        data = request.get_json(silent=True) or {}
-
-        allowed_fields = {
-            "title", "description", "subject", "task_date",
-            "start_time", "end_time", "priority", "status"
-        }
-
-        updates = {
-            key: value
-            for key, value in data.items()
-            if key in allowed_fields
-        }
-
-        if not updates:
-            return jsonify({"error": "No valid fields provided."}), 400
-
-        if "title" in updates:
-            updates["title"] = (updates["title"] or "").strip()
-
-            if not updates["title"]:
-                return jsonify({"error": "Task title is required."}), 400
-
-        existing = connection.execute("""
-            SELECT id FROM study_tasks
-            WHERE id = ? AND user_id = ?
-        """, (task_id, user["user_id"])).fetchone()
-
-        if not existing:
-            return jsonify({"error": "Task not found."}), 404
-
-        set_clause = ", ".join(
-            f"{field} = ?" for field in updates
-        )
-
-        values = list(updates.values()) + [
-            task_id,
-            user["user_id"]
-        ]
-
-        connection.execute(
-            f"""
-            UPDATE study_tasks
-            SET {set_clause}
-            WHERE id = ? AND user_id = ?
-            """,
-            values
-        )
-
-        connection.commit()
-
-        task = connection.execute("""
-            SELECT * FROM study_tasks
-            WHERE id = ? AND user_id = ?
-        """, (task_id, user["user_id"])).fetchone()
-
-        return jsonify({
-            "message": "Task updated successfully.",
-            "task": dict(task)
-        }), 200
-
-    except Exception as e:
-        connection.rollback()
-        print("Planner PUT error:", e)
-        return jsonify({"error": "Unable to update task."}), 500
-
-    finally:
-        connection.close()
-
-
-@app.route("/api/planner/tasks/<int:task_id>", methods=["DELETE"])
-def delete_planner_task(task_id):
-    connection = get_db_connection()
-
-    try:
-        user = get_logged_in_user(connection)
-
-        if not user:
-            return jsonify({"error": "Please login first."}), 401
-
-        cursor = connection.execute("""
-            DELETE FROM study_tasks
-            WHERE id = ? AND user_id = ?
-        """, (task_id, user["user_id"]))
-
-        if cursor.rowcount == 0:
-            return jsonify({"error": "Task not found."}), 404
-
-        connection.commit()
-
-        return jsonify({
-            "message": "Task deleted successfully."
-        }), 200
-
-    except Exception as e:
-        connection.rollback()
-        print("Planner DELETE error:", e)
-        return jsonify({"error": "Unable to delete task."}), 500
-
-    finally:
-        connection.close()
-
-
-
 def unauthorized_response():
-
     return jsonify({
         "error": "Please log in to continue."
     }), 401
 
 
 def call_ollama(messages, username):
-
     personalized_prompt = (
         SYSTEM_PROMPT
         + f"\n\nThe logged-in user's account name is {username}."
@@ -407,45 +247,12 @@ def call_ollama(messages, username):
     response.raise_for_status()
 
     result = response.json()
-
     answer = result.get("message", {}).get("content")
 
     if not isinstance(answer, str) or not answer.strip():
         raise ValueError("Ollama returned an empty response.")
 
     return answer.strip()
-
-
-# ==========================================
-# MOCK INTERVIEW API
-# ==========================================
-
-import json
-
-
-def ensure_interview_columns(connection):
-    """Safely add interview detail columns to existing databases."""
-
-    existing_columns = {
-        row["name"]
-        for row in connection.execute(
-            "PRAGMA table_info(interview_sessions)"
-        ).fetchall()
-    }
-
-    required_columns = {
-        "questions": "TEXT DEFAULT '[]'",
-        "answers": "TEXT DEFAULT '[]'",
-        "review": "TEXT DEFAULT '[]'",
-        "status": "TEXT DEFAULT 'completed'"
-    }
-
-    for column, definition in required_columns.items():
-        if column not in existing_columns:
-            connection.execute(
-                f"ALTER TABLE interview_sessions "
-                f"ADD COLUMN {column} {definition}"
-            )
 
 
 def extract_json(text):
@@ -473,12 +280,213 @@ def extract_json(text):
 
 
 # ==========================================
-# START INTERVIEW
+# STUDY PLANNER API
+# ==========================================
+
+@app.route("/api/planner/tasks", methods=["GET"])
+def get_planner_tasks():
+    connection = get_db_connection()
+
+    try:
+        user = get_logged_in_user(connection)
+
+        if not user:
+            return unauthorized_response()
+
+        rows = connection.execute("""
+            SELECT id, title, description, subject, task_date,
+                   start_time, end_time, priority, status, created_at
+            FROM study_tasks
+            WHERE user_id = %s
+            ORDER BY task_date ASC, start_time ASC
+        """, (user["user_id"],)).fetchall()
+
+        return jsonify({
+            "tasks": [dict(row) for row in rows]
+        }), 200
+
+    except Exception as error:
+        print("Planner GET error:", error)
+        return jsonify({"error": "Unable to load planner tasks."}), 500
+
+    finally:
+        connection.close()
+
+
+@app.route("/api/planner/tasks", methods=["POST"])
+def add_planner_task():
+    connection = get_db_connection()
+
+    try:
+        user = get_logged_in_user(connection)
+
+        if not user:
+            return unauthorized_response()
+
+        data = request.get_json(silent=True) or {}
+        title = (data.get("title") or "").strip()
+
+        if not title:
+            return jsonify({"error": "Task title is required."}), 400
+
+        cursor = connection.execute("""
+            INSERT INTO study_tasks
+            (user_id, title, description, subject, task_date,
+             start_time, end_time, priority, status)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id
+        """, (
+            user["user_id"],
+            title,
+            data.get("description", ""),
+            data.get("subject", ""),
+            data.get("task_date"),
+            data.get("start_time"),
+            data.get("end_time"),
+            data.get("priority", "Medium"),
+            data.get("status", "Pending")
+        ))
+
+        task_id = cursor.fetchone()["id"]
+        connection.commit()
+
+        task = connection.execute("""
+            SELECT * FROM study_tasks
+            WHERE id = %s AND user_id = %s
+        """, (task_id, user["user_id"])).fetchone()
+
+        return jsonify({
+            "message": "Task added successfully.",
+            "task": dict(task)
+        }), 201
+
+    except Exception as error:
+        connection.rollback()
+        print("Planner POST error:", error)
+        return jsonify({"error": "Unable to add task."}), 500
+
+    finally:
+        connection.close()
+
+
+@app.route("/api/planner/tasks/<int:task_id>", methods=["PUT"])
+def update_planner_task(task_id):
+    connection = get_db_connection()
+
+    try:
+        user = get_logged_in_user(connection)
+
+        if not user:
+            return unauthorized_response()
+
+        data = request.get_json(silent=True) or {}
+
+        allowed_fields = {
+            "title", "description", "subject", "task_date",
+            "start_time", "end_time", "priority", "status"
+        }
+
+        updates = {
+            key: value
+            for key, value in data.items()
+            if key in allowed_fields
+        }
+
+        if not updates:
+            return jsonify({"error": "No valid fields provided."}), 400
+
+        if "title" in updates:
+            updates["title"] = (updates["title"] or "").strip()
+
+            if not updates["title"]:
+                return jsonify({"error": "Task title is required."}), 400
+
+        existing = connection.execute("""
+            SELECT id FROM study_tasks
+            WHERE id = %s AND user_id = %s
+        """, (task_id, user["user_id"])).fetchone()
+
+        if not existing:
+            return jsonify({"error": "Task not found."}), 404
+
+        set_clause = ", ".join(
+            f"{field} = %s" for field in updates
+        )
+
+        values = list(updates.values()) + [
+            task_id,
+            user["user_id"]
+        ]
+
+        connection.execute(
+            f"""
+            UPDATE study_tasks
+            SET {set_clause}
+            WHERE id = %s AND user_id = %s
+            """,
+            values
+        )
+
+        connection.commit()
+
+        task = connection.execute("""
+            SELECT * FROM study_tasks
+            WHERE id = %s AND user_id = %s
+        """, (task_id, user["user_id"])).fetchone()
+
+        return jsonify({
+            "message": "Task updated successfully.",
+            "task": dict(task)
+        }), 200
+
+    except Exception as error:
+        connection.rollback()
+        print("Planner PUT error:", error)
+        return jsonify({"error": "Unable to update task."}), 500
+
+    finally:
+        connection.close()
+
+
+@app.route("/api/planner/tasks/<int:task_id>", methods=["DELETE"])
+def delete_planner_task(task_id):
+    connection = get_db_connection()
+
+    try:
+        user = get_logged_in_user(connection)
+
+        if not user:
+            return unauthorized_response()
+
+        cursor = connection.execute("""
+            DELETE FROM study_tasks
+            WHERE id = %s AND user_id = %s
+        """, (task_id, user["user_id"]))
+
+        if cursor.rowcount == 0:
+            return jsonify({"error": "Task not found."}), 404
+
+        connection.commit()
+
+        return jsonify({
+            "message": "Task deleted successfully."
+        }), 200
+
+    except Exception as error:
+        connection.rollback()
+        print("Planner DELETE error:", error)
+        return jsonify({"error": "Unable to delete task."}), 500
+
+    finally:
+        connection.close()
+
+
+# ==========================================
+# MOCK INTERVIEW API
 # ==========================================
 
 @app.route("/api/interview/start", methods=["POST"])
 def start_interview():
-
     connection = get_db_connection()
 
     try:
@@ -542,7 +550,6 @@ Rules:
         )
 
         result = extract_json(ai_response)
-
         questions = result.get("questions") if isinstance(result, dict) else result
 
         if not isinstance(questions, list) or len(questions) != question_count:
@@ -580,16 +587,10 @@ Rules:
 
         connection.execute("""
             INSERT INTO interview_sessions (
-                user_id,
-                interview_id,
-                category,
-                difficulty,
-                score,
-                questions,
-                answers,
-                status
+                user_id, interview_id, category, difficulty,
+                score, questions, answers, status
             )
-            VALUES (?, ?, ?, ?, 0, ?, '[]', 'in_progress')
+            VALUES (%s, %s, %s, %s, 0, %s, '[]', 'in_progress')
         """, (
             user["user_id"],
             interview_id,
@@ -607,9 +608,11 @@ Rules:
         }), 201
 
     except requests.exceptions.ConnectionError:
+        connection.rollback()
         return jsonify({"error": "Ollama is not running. Start Ollama first."}), 503
 
     except requests.exceptions.Timeout:
+        connection.rollback()
         return jsonify({"error": "AI request timed out. Please try again."}), 504
 
     except (requests.exceptions.RequestException, ValueError, json.JSONDecodeError) as error:
@@ -626,13 +629,8 @@ Rules:
         connection.close()
 
 
-# ==========================================
-# SUBMIT AND EVALUATE INTERVIEW
-# ==========================================
-
 @app.route("/api/interview/submit", methods=["POST"])
 def submit_interview():
-
     connection = get_db_connection()
 
     try:
@@ -660,12 +658,8 @@ def submit_interview():
         interview = connection.execute("""
             SELECT *
             FROM interview_sessions
-            WHERE interview_id = ?
-            AND user_id = ?
-        """, (
-            interview_id,
-            user["user_id"]
-        )).fetchone()
+            WHERE interview_id = %s AND user_id = %s
+        """, (interview_id, user["user_id"])).fetchone()
 
         if not interview:
             return jsonify({"error": "Interview not found."}), 404
@@ -737,7 +731,6 @@ Rules:
         result = extract_json(ai_response)
 
         score = max(0, min(100, float(result.get("score", 0))))
-
         feedback = str(result.get("feedback", "Interview evaluated."))
 
         strengths = result.get("strengths", [])
@@ -766,20 +759,21 @@ Rules:
 
         connection.execute("""
             UPDATE interview_sessions
-            SET score = ?,
-                feedback = ?,
-                strengths = ?,
-                improvements = ?,
-                answers = ?,
+            SET score = %s,
+                feedback = %s,
+                strengths = %s,
+                improvements = %s,
+                answers = %s,
+                review = %s,
                 status = 'completed'
-            WHERE interview_id = ?
-            AND user_id = ?
+            WHERE interview_id = %s AND user_id = %s
         """, (
             score,
             feedback,
             json.dumps(strengths, ensure_ascii=False),
             json.dumps(improvements, ensure_ascii=False),
             json.dumps(normalized_answers, ensure_ascii=False),
+            json.dumps(review, ensure_ascii=False),
             interview_id,
             user["user_id"]
         ))
@@ -820,13 +814,8 @@ Rules:
         connection.close()
 
 
-# ==========================================
-# GET LOGGED-IN USER'S INTERVIEW HISTORY
-# ==========================================
-
 @app.route("/api/interview/history", methods=["GET"])
 def get_interview_history():
-
     connection = get_db_connection()
 
     try:
@@ -839,20 +828,11 @@ def get_interview_history():
         connection.commit()
 
         rows = connection.execute("""
-            SELECT
-                interview_id,
-                category,
-                difficulty,
-                score,
-                feedback,
-                strengths,
-                improvements,
-                questions,
-                answers,
-                status,
-                created_at
+            SELECT interview_id, category, difficulty, score,
+                   feedback, strengths, improvements, questions,
+                   answers, review, status, created_at
             FROM interview_sessions
-            WHERE user_id = ?
+            WHERE user_id = %s
             ORDER BY created_at DESC
         """, (user["user_id"],)).fetchall()
 
@@ -861,7 +841,7 @@ def get_interview_history():
         for row in rows:
             item = dict(row)
 
-            for field in ["questions", "answers", "strengths", "improvements"]:
+            for field in ["questions", "answers", "strengths", "improvements", "review"]:
                 try:
                     item[field] = json.loads(item[field] or "[]")
                 except (TypeError, json.JSONDecodeError):
@@ -881,13 +861,13 @@ def get_interview_history():
     finally:
         connection.close()
 
+
 # ==========================================
 # REGISTER
 # ==========================================
 
 @app.route("/api/auth/register", methods=["POST"])
 def register():
-
     data = request.get_json(silent=True)
 
     if not isinstance(data, dict):
@@ -897,39 +877,26 @@ def register():
     email = data.get("email", "")
     password = data.get("password", "")
 
-    if not all(
-        isinstance(value, str)
-        for value in [name, email, password]
-    ):
+    if not all(isinstance(value, str) for value in [name, email, password]):
         return jsonify({"error": "Invalid input data."}), 400
 
     name = name.strip()
     email = email.strip().lower()
 
     if not name or not email or not password:
-        return jsonify({
-            "error": "Please fill in all fields."
-        }), 400
+        return jsonify({"error": "Please fill in all fields."}), 400
 
     if len(name) > 100 or len(email) > 254:
-        return jsonify({
-            "error": "Name or email is too long."
-        }), 400
+        return jsonify({"error": "Name or email is too long."}), 400
 
     if "@" not in email or "." not in email.split("@")[-1]:
-        return jsonify({
-            "error": "Please enter a valid email address."
-        }), 400
+        return jsonify({"error": "Please enter a valid email address."}), 400
 
     if len(password) < 8:
-        return jsonify({
-            "error": "Password must contain at least 8 characters."
-        }), 400
+        return jsonify({"error": "Password must contain at least 8 characters."}), 400
 
     if len(password) > 128:
-        return jsonify({
-            "error": "Password is too long."
-        }), 400
+        return jsonify({"error": "Password is too long."}), 400
 
     user_id = str(uuid.uuid4())
     password_hash = generate_password_hash(password)
@@ -937,29 +904,17 @@ def register():
     connection = get_db_connection()
 
     try:
-
         connection.execute("""
-            INSERT INTO users (
-                user_id,
-                username,
-                email,
-                password_hash
-            )
-            VALUES (?, ?, ?, ?)
-        """, (
-            user_id,
-            name,
-            email,
-            password_hash
-        ))
+            INSERT INTO users (user_id, username, email, password_hash)
+            VALUES (%s, %s, %s, %s)
+        """, (user_id, name, email, password_hash))
 
         connection.commit()
 
-        # FIX: Include bio and avatar when retrieving the new user.
         user = connection.execute("""
             SELECT user_id, username, email, bio, avatar
             FROM users
-            WHERE user_id = ?
+            WHERE user_id = %s
         """, (user_id,)).fetchone()
 
         session.clear()
@@ -972,23 +927,18 @@ def register():
         }), 201
 
     except Exception as error:
-
         connection.rollback()
 
-        if "UNIQUE constraint failed: users.email" in str(error):
+        if getattr(error, "pgcode", None) == "23505":
             return jsonify({
                 "error": "An account with this email already exists."
             }), 409
 
         print("Registration error:", error)
-
-        return jsonify({
-            "error": "Could not create your account."
-        }), 500
+        return jsonify({"error": "Could not create your account."}), 500
 
     finally:
         connection.close()
-
 
 
 # ==========================================
@@ -997,7 +947,6 @@ def register():
 
 @app.route("/api/auth/login", methods=["POST"])
 def login():
-
     data = request.get_json(silent=True)
 
     if not isinstance(data, dict):
@@ -1012,29 +961,22 @@ def login():
     email = email.strip().lower()
 
     if not email or not password:
-        return jsonify({
-            "error": "Please enter your email and password."
-        }), 400
+        return jsonify({"error": "Please enter your email and password."}), 400
 
     connection = get_db_connection()
 
     try:
-
         user = connection.execute("""
             SELECT *
             FROM users
-            WHERE email = ?
+            WHERE email = %s
         """, (email,)).fetchone()
 
         if not user or not user["password_hash"]:
-            return jsonify({
-                "error": "Invalid email or password."
-            }), 401
+            return jsonify({"error": "Invalid email or password."}), 401
 
         if not check_password_hash(user["password_hash"], password):
-            return jsonify({
-                "error": "Invalid email or password."
-            }), 401
+            return jsonify({"error": "Invalid email or password."}), 401
 
         session.clear()
         session["user_id"] = user["user_id"]
@@ -1046,12 +988,8 @@ def login():
         }), 200
 
     except Exception as error:
-
         print("Login error:", error)
-
-        return jsonify({
-            "error": "Something went wrong during login."
-        }), 500
+        return jsonify({"error": "Something went wrong during login."}), 500
 
     finally:
         connection.close()
@@ -1063,28 +1001,20 @@ def login():
 
 @app.route("/api/auth/me", methods=["GET"])
 def get_current_user():
-
     connection = get_db_connection()
 
     try:
-
         user = get_logged_in_user(connection)
 
         if not user:
             session.clear()
             return unauthorized_response()
 
-        return jsonify({
-            "user": get_user_data(user)
-        }), 200
+        return jsonify({"user": get_user_data(user)}), 200
 
     except Exception as error:
-
         print("Session restore error:", error)
-
-        return jsonify({
-            "error": "Could not restore your session."
-        }), 500
+        return jsonify({"error": "Could not restore your session."}), 500
 
     finally:
         connection.close()
@@ -1096,20 +1026,12 @@ def get_current_user():
 
 @app.route("/api/auth/logout", methods=["POST"])
 def logout():
-
     session.clear()
-
-    return jsonify({
-        "message": "Logged out successfully."
-    }), 200
+    return jsonify({"message": "Logged out successfully."}), 200
 
 
 # ==========================================
-# ACCOUNT DETAILS
-# ==========================================
-
-# ==========================================
-# Profile - GET PROFILE
+# PROFILE - GET PROFILE
 # ==========================================
 
 @app.route("/api/profile", methods=["GET"])
@@ -1123,15 +1045,10 @@ def get_profile():
             return unauthorized_response()
 
         achievements = connection.execute("""
-            SELECT
-                id,
-                achievement_name,
-                description,
-                category,
-                unlocked,
-                unlocked_at
+            SELECT id, achievement_name, description,
+                   category, unlocked, unlocked_at
             FROM achievements
-            WHERE user_id = ?
+            WHERE user_id = %s
             ORDER BY id DESC
         """, (user["user_id"],)).fetchall()
 
@@ -1149,23 +1066,18 @@ def get_profile():
         profile = get_user_data(user)
         profile["achievements"] = achievement_list
 
-        return jsonify({
-            "profile": profile
-        }), 200
+        return jsonify({"profile": profile}), 200
 
     except Exception as error:
         print("Profile error:", error)
-
-        return jsonify({
-            "error": "Could not load account details."
-        }), 500
+        return jsonify({"error": "Could not load account details."}), 500
 
     finally:
         connection.close()
 
 
 # ==========================================
-# Profile - UPDATE PROFILE
+# PROFILE - UPDATE PROFILE
 # ==========================================
 
 @app.route("/api/profile", methods=["PUT"])
@@ -1209,32 +1121,22 @@ def update_profile():
         if not user:
             return unauthorized_response()
 
-        # Keep existing values when a field isn't supplied.
-        new_username = (
-            username if username is not None else user["username"]
-        )
+        new_username = username if username is not None else user["username"]
         new_bio = bio if bio is not None else user["bio"]
         new_avatar = avatar if avatar is not None else user["avatar"]
 
         connection.execute("""
             UPDATE users
-            SET username = ?,
-                bio = ?,
-                avatar = ?
-            WHERE user_id = ?
-        """, (
-            new_username,
-            new_bio,
-            new_avatar,
-            user["user_id"]
-        ))
+            SET username = %s, bio = %s, avatar = %s
+            WHERE user_id = %s
+        """, (new_username, new_bio, new_avatar, user["user_id"]))
 
         connection.commit()
 
         updated_user = connection.execute("""
             SELECT user_id, username, email, bio, avatar
             FROM users
-            WHERE user_id = ?
+            WHERE user_id = %s
         """, (user["user_id"],)).fetchone()
 
         return jsonify({
@@ -1245,17 +1147,14 @@ def update_profile():
     except Exception as error:
         connection.rollback()
         print("Profile update error:", error)
-
-        return jsonify({
-            "error": "Could not update account details."
-        }), 500
+        return jsonify({"error": "Could not update account details."}), 500
 
     finally:
         connection.close()
 
 
 # ==========================================
-# Profile - ADD ACHIEVEMENT
+# PROFILE - ADD ACHIEVEMENT
 # ==========================================
 
 @app.route("/api/profile/achievements", methods=["POST"])
@@ -1269,10 +1168,7 @@ def add_achievement():
     description = data.get("description", "")
     category = data.get("category", "General")
 
-    if not all(
-        isinstance(value, str)
-        for value in [title, description, category]
-    ):
+    if not all(isinstance(value, str) for value in [title, description, category]):
         return jsonify({"error": "Invalid achievement data."}), 400
 
     title = title.strip()
@@ -1295,33 +1191,21 @@ def add_achievement():
 
         cursor = connection.execute("""
             INSERT INTO achievements (
-                user_id,
-                achievement_name,
-                description,
-                category,
-                unlocked,
-                unlocked_at
+                user_id, achievement_name, description,
+                category, unlocked, unlocked_at
             )
-            VALUES (?, ?, ?, ?, 1, CURRENT_TIMESTAMP)
-        """, (
-            user["user_id"],
-            title,
-            description,
-            category
-        ))
+            VALUES (%s, %s, %s, %s, 1, CURRENT_TIMESTAMP)
+            RETURNING id
+        """, (user["user_id"], title, description, category))
 
-        achievement_id = cursor.lastrowid
+        achievement_id = cursor.fetchone()["id"]
         connection.commit()
 
         achievement = connection.execute("""
             SELECT id, achievement_name, description, category, unlocked_at
             FROM achievements
-            WHERE id = ?
-            AND user_id = ?
-        """, (
-            achievement_id,
-            user["user_id"]
-        )).fetchone()
+            WHERE id = %s AND user_id = %s
+        """, (achievement_id, user["user_id"])).fetchone()
 
         return jsonify({
             "message": "Achievement saved successfully.",
@@ -1337,23 +1221,17 @@ def add_achievement():
     except Exception as error:
         connection.rollback()
         print("Add achievement error:", error)
-
-        return jsonify({
-            "error": "Could not save achievement."
-        }), 500
+        return jsonify({"error": "Could not save achievement."}), 500
 
     finally:
         connection.close()
 
 
 # ==========================================
-# Profile - DELETE OWN ACHIEVEMENT
+# PROFILE - DELETE ACHIEVEMENT
 # ==========================================
 
-@app.route(
-    "/api/profile/achievements/<int:achievement_id>",
-    methods=["DELETE"]
-)
+@app.route("/api/profile/achievements/<int:achievement_id>", methods=["DELETE"])
 def delete_achievement(achievement_id):
     connection = get_db_connection()
 
@@ -1365,36 +1243,24 @@ def delete_achievement(achievement_id):
 
         result = connection.execute("""
             DELETE FROM achievements
-            WHERE id = ?
-            AND user_id = ?
-        """, (
-            achievement_id,
-            user["user_id"]
-        ))
+            WHERE id = %s AND user_id = %s
+        """, (achievement_id, user["user_id"]))
 
         if result.rowcount == 0:
             connection.rollback()
-
-            return jsonify({
-                "error": "Achievement not found."
-            }), 404
+            return jsonify({"error": "Achievement not found."}), 404
 
         connection.commit()
-
-        return jsonify({
-            "message": "Achievement deleted successfully."
-        }), 200
+        return jsonify({"message": "Achievement deleted successfully."}), 200
 
     except Exception as error:
         connection.rollback()
         print("Delete achievement error:", error)
-
-        return jsonify({
-            "error": "Could not delete achievement."
-        }), 500
+        return jsonify({"error": "Could not delete achievement."}), 500
 
     finally:
         connection.close()
+
 
 # ==========================================
 # CREATE NEW CHAT
@@ -1402,11 +1268,9 @@ def delete_achievement(achievement_id):
 
 @app.route("/api/chats", methods=["POST"])
 def create_chat():
-
     connection = get_db_connection()
 
     try:
-
         user = get_logged_in_user(connection)
 
         if not user:
@@ -1415,17 +1279,9 @@ def create_chat():
         conversation_id = str(uuid.uuid4())
 
         connection.execute("""
-            INSERT INTO chat_conversations (
-                conversation_id,
-                user_id,
-                title
-            )
-            VALUES (?, ?, ?)
-        """, (
-            conversation_id,
-            user["user_id"],
-            "New Chat"
-        ))
+            INSERT INTO chat_conversations (conversation_id, user_id, title)
+            VALUES (%s, %s, %s)
+        """, (conversation_id, user["user_id"], "New Chat"))
 
         connection.commit()
 
@@ -1439,123 +1295,83 @@ def create_chat():
         }), 201
 
     except Exception as error:
-
         connection.rollback()
         print("Create chat error:", error)
-
-        return jsonify({
-            "error": "Could not create a new chat."
-        }), 500
+        return jsonify({"error": "Could not create a new chat."}), 500
 
     finally:
         connection.close()
 
 
 # ==========================================
-# GET CURRENT USER'S CHAT LIST
+# GET CHAT LIST
 # ==========================================
 
 @app.route("/api/chats", methods=["GET"])
 def get_chats():
-
     connection = get_db_connection()
 
     try:
-
         user = get_logged_in_user(connection)
 
         if not user:
             return unauthorized_response()
 
         chats = connection.execute("""
-            SELECT
-                conversation_id,
-                title,
-                created_at,
-                updated_at
+            SELECT conversation_id, title, created_at, updated_at
             FROM chat_conversations
-            WHERE user_id = ?
+            WHERE user_id = %s
             ORDER BY updated_at DESC
         """, (user["user_id"],)).fetchall()
 
-        return jsonify({
-            "chats": [
-                dict(chat) for chat in chats
-            ]
-        }), 200
+        return jsonify({"chats": [dict(chat) for chat in chats]}), 200
 
     except Exception as error:
-
         print("Get chats error:", error)
-
-        return jsonify({
-            "error": "Could not load your conversations."
-        }), 500
+        return jsonify({"error": "Could not load your conversations."}), 500
 
     finally:
         connection.close()
 
 
 # ==========================================
-# GET ONE CHAT AND ITS MESSAGES
+# GET ONE CHAT AND MESSAGES
 # ==========================================
 
 @app.route("/api/chats/<conversation_id>", methods=["GET"])
 def get_chat(conversation_id):
-
     connection = get_db_connection()
 
     try:
-
         user = get_logged_in_user(connection)
 
         if not user:
             return unauthorized_response()
 
         conversation = connection.execute("""
-            SELECT
-                conversation_id,
-                title,
-                created_at,
-                updated_at
+            SELECT conversation_id, title, created_at, updated_at
             FROM chat_conversations
-            WHERE conversation_id = ?
-            AND user_id = ?
-        """, (
-            conversation_id,
-            user["user_id"]
-        )).fetchone()
+            WHERE conversation_id = %s AND user_id = %s
+        """, (conversation_id, user["user_id"])).fetchone()
 
         if not conversation:
-            return jsonify({
-                "error": "Conversation not found."
-            }), 404
+            return jsonify({"error": "Conversation not found."}), 404
 
         messages = connection.execute("""
-            SELECT
-                message_id,
-                role,
-                content,
-                created_at
+            SELECT message_id, role, content, created_at
             FROM chat_messages
-            WHERE conversation_id = ?
+            WHERE conversation_id = %s
             ORDER BY message_id ASC
         """, (conversation_id,)).fetchall()
 
         return jsonify({
             "conversation": dict(conversation),
-            "messages": [
-                dict(message) for message in messages
-            ]
+            "messages": [dict(message) for message in messages]
         }), 200
 
     except Exception as error:
-
         print("Get conversation error:", error)
-
-        return jsonify({
-            "error": "Could not load this conversation."
-        }), 500
+        return jsonify({"error": "Could not load this conversation."}), 500
 
     finally:
         connection.close()
@@ -1565,12 +1381,8 @@ def get_chat(conversation_id):
 # SEND MESSAGE AND SAVE CHAT
 # ==========================================
 
-@app.route(
-    "/api/chats/<conversation_id>/messages",
-    methods=["POST"]
-)
+@app.route("/api/chats/<conversation_id>/messages", methods=["POST"])
 def send_chat_message(conversation_id):
-
     data = request.get_json(silent=True)
 
     if not isinstance(data, dict):
@@ -1587,117 +1399,63 @@ def send_chat_message(conversation_id):
         return jsonify({"error": "Message cannot be empty."}), 400
 
     if len(content) > 5000:
-        return jsonify({
-            "error": "Message is too long. Maximum 5000 characters."
-        }), 400
+        return jsonify({"error": "Message is too long. Maximum 5000 characters."}), 400
 
     connection = get_db_connection()
 
     try:
-
         user = get_logged_in_user(connection)
 
         if not user:
             return unauthorized_response()
 
-        # Check that this conversation belongs to this account.
         conversation = connection.execute("""
             SELECT conversation_id, title
             FROM chat_conversations
-            WHERE conversation_id = ?
-            AND user_id = ?
-        """, (
-            conversation_id,
-            user["user_id"]
-        )).fetchone()
+            WHERE conversation_id = %s AND user_id = %s
+        """, (conversation_id, user["user_id"])).fetchone()
 
         if not conversation:
-            return jsonify({
-                "error": "Conversation not found."
-            }), 404
+            return jsonify({"error": "Conversation not found."}), 404
 
-        # Retrieve ONLY this conversation's messages.
         previous_messages = connection.execute("""
             SELECT role, content
             FROM chat_messages
-            WHERE conversation_id = ?
+            WHERE conversation_id = %s
             ORDER BY message_id ASC
         """, (conversation_id,)).fetchall()
 
         history = [
-            {
-                "role": message["role"],
-                "content": message["content"]
-            }
+            {"role": message["role"], "content": message["content"]}
             for message in previous_messages[-20:]
         ]
 
-        history.append({
-            "role": "user",
-            "content": content
-        })
+        history.append({"role": "user", "content": content})
 
-        # Generate the response using the logged-in user's context.
-        answer = call_ollama(
-            history,
-            user["username"]
-        )
-
-        # Save both messages only after receiving the AI response.
-        connection.execute("""
-            INSERT INTO chat_messages (
-                conversation_id,
-                role,
-                content
-            )
-            VALUES (?, ?, ?)
-        """, (
-            conversation_id,
-            "user",
-            content
-        ))
+        answer = call_ollama(history, user["username"])
 
         connection.execute("""
-            INSERT INTO chat_messages (
-                conversation_id,
-                role,
-                content
-            )
-            VALUES (?, ?, ?)
-        """, (
-            conversation_id,
-            "assistant",
-            answer
-        ))
+            INSERT INTO chat_messages (conversation_id, role, content)
+            VALUES (%s, %s, %s)
+        """, (conversation_id, "user", content))
 
-        # Use the first user message as the conversation title.
+        connection.execute("""
+            INSERT INTO chat_messages (conversation_id, role, content)
+            VALUES (%s, %s, %s)
+        """, (conversation_id, "assistant", answer))
+
         if conversation["title"] == "New Chat":
-
-            title = content[:45]
-
             connection.execute("""
                 UPDATE chat_conversations
-                SET title = ?,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE conversation_id = ?
-                AND user_id = ?
-            """, (
-                title,
-                conversation_id,
-                user["user_id"]
-            ))
-
+                SET title = %s, updated_at = CURRENT_TIMESTAMP
+                WHERE conversation_id = %s AND user_id = %s
+            """, (content[:45], conversation_id, user["user_id"]))
         else:
-
             connection.execute("""
                 UPDATE chat_conversations
                 SET updated_at = CURRENT_TIMESTAMP
-                WHERE conversation_id = ?
-                AND user_id = ?
-            """, (
-                conversation_id,
-                user["user_id"]
-            ))
+                WHERE conversation_id = %s AND user_id = %s
+            """, (conversation_id, user["user_id"]))
 
         connection.commit()
 
@@ -1709,38 +1467,22 @@ def send_chat_message(conversation_id):
         }), 200
 
     except requests.exceptions.ConnectionError:
-
         connection.rollback()
-
-        return jsonify({
-            "error": "Ollama is not running. Please start Ollama."
-        }), 503
+        return jsonify({"error": "Ollama is not running. Please start Ollama."}), 503
 
     except requests.exceptions.Timeout:
-
         connection.rollback()
-
-        return jsonify({
-            "error": "AI response timed out. Please try again."
-        }), 504
+        return jsonify({"error": "AI response timed out. Please try again."}), 504
 
     except requests.exceptions.HTTPError as error:
-
         connection.rollback()
         print("Ollama HTTP error:", error)
-
-        return jsonify({
-            "error": "Ollama returned an error. Check your model."
-        }), 502
+        return jsonify({"error": "Ollama returned an error. Check your model."}), 502
 
     except Exception as error:
-
         connection.rollback()
         print("Send message error:", error)
-
-        return jsonify({
-            "error": "Could not process your message."
-        }), 500
+        return jsonify({"error": "Could not process your message."}), 500
 
     finally:
         connection.close()
@@ -1752,11 +1494,9 @@ def send_chat_message(conversation_id):
 
 @app.route("/api/chats/<conversation_id>", methods=["DELETE"])
 def delete_chat(conversation_id):
-
     connection = get_db_connection()
 
     try:
-
         user = get_logged_in_user(connection)
 
         if not user:
@@ -1764,32 +1504,20 @@ def delete_chat(conversation_id):
 
         result = connection.execute("""
             DELETE FROM chat_conversations
-            WHERE conversation_id = ?
-            AND user_id = ?
-        """, (
-            conversation_id,
-            user["user_id"]
-        ))
-
-        connection.commit()
+            WHERE conversation_id = %s AND user_id = %s
+        """, (conversation_id, user["user_id"]))
 
         if result.rowcount == 0:
-            return jsonify({
-                "error": "Conversation not found."
-            }), 404
+            connection.rollback()
+            return jsonify({"error": "Conversation not found."}), 404
 
-        return jsonify({
-            "message": "Conversation deleted successfully."
-        }), 200
+        connection.commit()
+        return jsonify({"message": "Conversation deleted successfully."}), 200
 
     except Exception as error:
-
         connection.rollback()
         print("Delete chat error:", error)
-
-        return jsonify({
-            "error": "Could not delete this conversation."
-        }), 500
+        return jsonify({"error": "Could not delete this conversation."}), 500
 
     finally:
         connection.close()
@@ -1801,11 +1529,9 @@ def delete_chat(conversation_id):
 
 @app.route("/chat", methods=["POST"])
 def chat():
-
     connection = get_db_connection()
 
     try:
-
         user = get_logged_in_user(connection)
 
         if not user:
@@ -1824,7 +1550,6 @@ def chat():
         conversation = []
 
         for message in messages[-20:]:
-
             if not isinstance(message, dict):
                 continue
 
@@ -1843,47 +1568,25 @@ def chat():
             })
 
         if not conversation or conversation[-1]["role"] != "user":
-            return jsonify({
-                "error": "Please send a valid question."
-            }), 400
+            return jsonify({"error": "Please send a valid question."}), 400
 
-        answer = call_ollama(
-            conversation,
-            user["username"]
-        )
+        answer = call_ollama(conversation, user["username"])
 
-        return jsonify({
-            "answer": answer,
-            "model": MODEL
-        }), 200
+        return jsonify({"answer": answer, "model": MODEL}), 200
 
     except requests.exceptions.ConnectionError:
-
-        return jsonify({
-            "error": "Ollama is not running."
-        }), 503
+        return jsonify({"error": "Ollama is not running."}), 503
 
     except requests.exceptions.Timeout:
-
-        return jsonify({
-            "error": "AI response timed out."
-        }), 504
+        return jsonify({"error": "AI response timed out."}), 504
 
     except Exception as error:
-
         print("Chat error:", error)
-
-        return jsonify({
-            "error": "Something went wrong in the chatbot."
-        }), 500
+        return jsonify({"error": "Something went wrong in the chatbot."}), 500
 
     finally:
         connection.close()
 
-
-# ==========================================
-# HOME
-# ==========================================
 
 # ==========================================
 # COMMUNITY - GET ALL POSTS
@@ -1891,7 +1594,6 @@ def chat():
 
 @app.route("/api/community/posts", methods=["GET"])
 def get_community_posts():
-
     connection = get_db_connection()
 
     try:
@@ -1908,41 +1610,31 @@ def get_community_posts():
                 p.content,
                 p.created_at,
                 p.updated_at,
-
                 (
                     SELECT COUNT(*)
                     FROM post_likes l
                     WHERE l.post_id = p.id
                 ) AS like_count,
-
                 (
                     SELECT COUNT(*)
                     FROM post_comments c
                     WHERE c.post_id = p.id
                 ) AS comment_count,
-
                 EXISTS (
                     SELECT 1
                     FROM post_likes l
-                    WHERE l.post_id = p.id
-                    AND l.user_id = ?
+                    WHERE l.post_id = p.id AND l.user_id = %s
                 ) AS liked_by_me
-
             FROM community_posts p
             JOIN users u ON p.user_id = u.user_id
             ORDER BY p.created_at DESC, p.id DESC
         """, (user["user_id"],)).fetchall()
 
-        return jsonify({
-            "posts": [dict(post) for post in posts]
-        }), 200
+        return jsonify({"posts": [dict(post) for post in posts]}), 200
 
     except Exception as error:
         print("Community feed error:", error)
-
-        return jsonify({
-            "error": "Could not load community posts."
-        }), 500
+        return jsonify({"error": "Could not load community posts."}), 500
 
     finally:
         connection.close()
@@ -1954,7 +1646,6 @@ def get_community_posts():
 
 @app.route("/api/community/posts", methods=["POST"])
 def create_community_post():
-
     data = request.get_json(silent=True)
 
     if not isinstance(data, dict):
@@ -1971,9 +1662,7 @@ def create_community_post():
         return jsonify({"error": "Post cannot be empty."}), 400
 
     if len(content) > 3000:
-        return jsonify({
-            "error": "Post cannot exceed 3000 characters."
-        }), 400
+        return jsonify({"error": "Post cannot exceed 3000 characters."}), 400
 
     connection = get_db_connection()
 
@@ -1985,24 +1674,19 @@ def create_community_post():
 
         cursor = connection.execute("""
             INSERT INTO community_posts (user_id, content)
-            VALUES (?, ?)
+            VALUES (%s, %s)
+            RETURNING id
         """, (user["user_id"], content))
 
-        post_id = cursor.lastrowid
-
+        post_id = cursor.fetchone()["id"]
         connection.commit()
 
         post = connection.execute("""
-            SELECT
-                p.id,
-                p.user_id,
-                u.username,
-                p.content,
-                p.created_at,
-                p.updated_at
+            SELECT p.id, p.user_id, u.username, p.content,
+                   p.created_at, p.updated_at
             FROM community_posts p
             JOIN users u ON p.user_id = u.user_id
-            WHERE p.id = ?
+            WHERE p.id = %s
         """, (post_id,)).fetchone()
 
         result = dict(post)
@@ -2018,10 +1702,7 @@ def create_community_post():
     except Exception as error:
         connection.rollback()
         print("Create post error:", error)
-
-        return jsonify({
-            "error": "Could not create your post."
-        }), 500
+        return jsonify({"error": "Could not create your post."}), 500
 
     finally:
         connection.close()
@@ -2033,7 +1714,6 @@ def create_community_post():
 
 @app.route("/api/community/posts/<int:post_id>", methods=["PUT"])
 def update_community_post(post_id):
-
     data = request.get_json(silent=True)
 
     if not isinstance(data, dict):
@@ -2050,9 +1730,7 @@ def update_community_post(post_id):
         return jsonify({"error": "Post cannot be empty."}), 400
 
     if len(content) > 3000:
-        return jsonify({
-            "error": "Post cannot exceed 3000 characters."
-        }), 400
+        return jsonify({"error": "Post cannot exceed 3000 characters."}), 400
 
     connection = get_db_connection()
 
@@ -2064,32 +1742,23 @@ def update_community_post(post_id):
 
         result = connection.execute("""
             UPDATE community_posts
-            SET content = ?,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-            AND user_id = ?
+            SET content = %s, updated_at = CURRENT_TIMESTAMP
+            WHERE id = %s AND user_id = %s
         """, (content, post_id, user["user_id"]))
 
         if result.rowcount == 0:
             connection.rollback()
-
             return jsonify({
                 "error": "Post not found or you do not own this post."
             }), 404
 
         connection.commit()
-
-        return jsonify({
-            "message": "Post updated successfully."
-        }), 200
+        return jsonify({"message": "Post updated successfully."}), 200
 
     except Exception as error:
         connection.rollback()
         print("Update post error:", error)
-
-        return jsonify({
-            "error": "Could not update your post."
-        }), 500
+        return jsonify({"error": "Could not update your post."}), 500
 
     finally:
         connection.close()
@@ -2101,7 +1770,6 @@ def update_community_post(post_id):
 
 @app.route("/api/community/posts/<int:post_id>", methods=["DELETE"])
 def delete_community_post(post_id):
-
     connection = get_db_connection()
 
     try:
@@ -2112,30 +1780,22 @@ def delete_community_post(post_id):
 
         result = connection.execute("""
             DELETE FROM community_posts
-            WHERE id = ?
-            AND user_id = ?
+            WHERE id = %s AND user_id = %s
         """, (post_id, user["user_id"]))
 
         if result.rowcount == 0:
             connection.rollback()
-
             return jsonify({
                 "error": "Post not found or you do not own this post."
             }), 404
 
         connection.commit()
-
-        return jsonify({
-            "message": "Post deleted successfully."
-        }), 200
+        return jsonify({"message": "Post deleted successfully."}), 200
 
     except Exception as error:
         connection.rollback()
         print("Delete post error:", error)
-
-        return jsonify({
-            "error": "Could not delete your post."
-        }), 500
+        return jsonify({"error": "Could not delete your post."}), 500
 
     finally:
         connection.close()
@@ -2145,12 +1805,8 @@ def delete_community_post(post_id):
 # COMMUNITY - LIKE / UNLIKE POST
 # ==========================================
 
-@app.route(
-    "/api/community/posts/<int:post_id>/like",
-    methods=["POST"]
-)
+@app.route("/api/community/posts/<int:post_id>/like", methods=["POST"])
 def toggle_community_like(post_id):
-
     connection = get_db_connection()
 
     try:
@@ -2160,36 +1816,29 @@ def toggle_community_like(post_id):
             return unauthorized_response()
 
         post = connection.execute("""
-            SELECT id
-            FROM community_posts
-            WHERE id = ?
+            SELECT id FROM community_posts WHERE id = %s
         """, (post_id,)).fetchone()
 
         if not post:
             return jsonify({"error": "Post not found."}), 404
 
         existing_like = connection.execute("""
-            SELECT id
-            FROM post_likes
-            WHERE post_id = ?
-            AND user_id = ?
+            SELECT id FROM post_likes
+            WHERE post_id = %s AND user_id = %s
         """, (post_id, user["user_id"])).fetchone()
 
         if existing_like:
             connection.execute("""
                 DELETE FROM post_likes
-                WHERE post_id = ?
-                AND user_id = ?
+                WHERE post_id = %s AND user_id = %s
             """, (post_id, user["user_id"]))
-
             liked = False
-
         else:
             connection.execute("""
                 INSERT INTO post_likes (post_id, user_id)
-                VALUES (?, ?)
+                VALUES (%s, %s)
+                ON CONFLICT (post_id, user_id) DO NOTHING
             """, (post_id, user["user_id"]))
-
             liked = True
 
         connection.commit()
@@ -2197,7 +1846,7 @@ def toggle_community_like(post_id):
         like_count = connection.execute("""
             SELECT COUNT(*) AS total
             FROM post_likes
-            WHERE post_id = ?
+            WHERE post_id = %s
         """, (post_id,)).fetchone()["total"]
 
         return jsonify({
@@ -2209,10 +1858,7 @@ def toggle_community_like(post_id):
     except Exception as error:
         connection.rollback()
         print("Like error:", error)
-
-        return jsonify({
-            "error": "Could not update like."
-        }), 500
+        return jsonify({"error": "Could not update like."}), 500
 
     finally:
         connection.close()
@@ -2222,12 +1868,8 @@ def toggle_community_like(post_id):
 # COMMUNITY - GET POST COMMENTS
 # ==========================================
 
-@app.route(
-    "/api/community/posts/<int:post_id>/comments",
-    methods=["GET"]
-)
+@app.route("/api/community/posts/<int:post_id>/comments", methods=["GET"])
 def get_community_comments(post_id):
-
     connection = get_db_connection()
 
     try:
@@ -2237,38 +1879,26 @@ def get_community_comments(post_id):
             return unauthorized_response()
 
         post = connection.execute("""
-            SELECT id
-            FROM community_posts
-            WHERE id = ?
+            SELECT id FROM community_posts WHERE id = %s
         """, (post_id,)).fetchone()
 
         if not post:
             return jsonify({"error": "Post not found."}), 404
 
         comments = connection.execute("""
-            SELECT
-                c.id,
-                c.post_id,
-                c.user_id,
-                u.username,
-                c.content,
-                c.created_at
+            SELECT c.id, c.post_id, c.user_id, u.username,
+                   c.content, c.created_at
             FROM post_comments c
             JOIN users u ON c.user_id = u.user_id
-            WHERE c.post_id = ?
+            WHERE c.post_id = %s
             ORDER BY c.created_at ASC, c.id ASC
         """, (post_id,)).fetchall()
 
-        return jsonify({
-            "comments": [dict(comment) for comment in comments]
-        }), 200
+        return jsonify({"comments": [dict(comment) for comment in comments]}), 200
 
     except Exception as error:
         print("Get comments error:", error)
-
-        return jsonify({
-            "error": "Could not load comments."
-        }), 500
+        return jsonify({"error": "Could not load comments."}), 500
 
     finally:
         connection.close()
@@ -2278,12 +1908,8 @@ def get_community_comments(post_id):
 # COMMUNITY - ADD COMMENT
 # ==========================================
 
-@app.route(
-    "/api/community/posts/<int:post_id>/comments",
-    methods=["POST"]
-)
+@app.route("/api/community/posts/<int:post_id>/comments", methods=["POST"])
 def add_community_comment(post_id):
-
     data = request.get_json(silent=True)
 
     if not isinstance(data, dict):
@@ -2300,9 +1926,7 @@ def add_community_comment(post_id):
         return jsonify({"error": "Comment cannot be empty."}), 400
 
     if len(content) > 1000:
-        return jsonify({
-            "error": "Comment cannot exceed 1000 characters."
-        }), 400
+        return jsonify({"error": "Comment cannot exceed 1000 characters."}), 400
 
     connection = get_db_connection()
 
@@ -2313,44 +1937,33 @@ def add_community_comment(post_id):
             return unauthorized_response()
 
         post = connection.execute("""
-            SELECT id
-            FROM community_posts
-            WHERE id = ?
+            SELECT id FROM community_posts WHERE id = %s
         """, (post_id,)).fetchone()
 
         if not post:
             return jsonify({"error": "Post not found."}), 404
 
         cursor = connection.execute("""
-            INSERT INTO post_comments (
-                post_id,
-                user_id,
-                content
-            )
-            VALUES (?, ?, ?)
+            INSERT INTO post_comments (post_id, user_id, content)
+            VALUES (%s, %s, %s)
+            RETURNING id
         """, (post_id, user["user_id"], content))
 
-        comment_id = cursor.lastrowid
-
+        comment_id = cursor.fetchone()["id"]
         connection.commit()
 
         comment = connection.execute("""
-            SELECT
-                c.id,
-                c.post_id,
-                c.user_id,
-                u.username,
-                c.content,
-                c.created_at
+            SELECT c.id, c.post_id, c.user_id, u.username,
+                   c.content, c.created_at
             FROM post_comments c
             JOIN users u ON c.user_id = u.user_id
-            WHERE c.id = ?
+            WHERE c.id = %s
         """, (comment_id,)).fetchone()
 
         comment_count = connection.execute("""
             SELECT COUNT(*) AS total
             FROM post_comments
-            WHERE post_id = ?
+            WHERE post_id = %s
         """, (post_id,)).fetchone()["total"]
 
         return jsonify({
@@ -2362,10 +1975,7 @@ def add_community_comment(post_id):
     except Exception as error:
         connection.rollback()
         print("Add comment error:", error)
-
-        return jsonify({
-            "error": "Could not add your comment."
-        }), 500
+        return jsonify({"error": "Could not add your comment."}), 500
 
     finally:
         connection.close()
@@ -2375,12 +1985,8 @@ def add_community_comment(post_id):
 # COMMUNITY - DELETE OWN COMMENT
 # ==========================================
 
-@app.route(
-    "/api/community/comments/<int:comment_id>",
-    methods=["DELETE"]
-)
+@app.route("/api/community/comments/<int:comment_id>", methods=["DELETE"])
 def delete_community_comment(comment_id):
-
     connection = get_db_connection()
 
     try:
@@ -2391,39 +1997,33 @@ def delete_community_comment(comment_id):
 
         result = connection.execute("""
             DELETE FROM post_comments
-            WHERE id = ?
-            AND user_id = ?
+            WHERE id = %s AND user_id = %s
         """, (comment_id, user["user_id"]))
 
         if result.rowcount == 0:
             connection.rollback()
-
             return jsonify({
                 "error": "Comment not found or you do not own this comment."
             }), 404
 
         connection.commit()
-
-        return jsonify({
-            "message": "Comment deleted successfully."
-        }), 200
+        return jsonify({"message": "Comment deleted successfully."}), 200
 
     except Exception as error:
         connection.rollback()
         print("Delete comment error:", error)
-
-        return jsonify({
-            "error": "Could not delete your comment."
-        }), 500
+        return jsonify({"error": "Could not delete your comment."}), 500
 
     finally:
         connection.close()
 
 
+# ==========================================
+# HOME
+# ==========================================
 
 @app.route("/", methods=["GET"])
 def home():
-
     return jsonify({
         "status": "success",
         "message": "Achievo backend is running!"
@@ -2436,51 +2036,37 @@ def home():
 
 @app.route("/health", methods=["GET"])
 def health():
+    connection = None
 
     try:
-
-        response = requests.get(
-            OLLAMA_TAGS_URL,
-            timeout=5
-        )
-
-        response.raise_for_status()
-
-        models = response.json().get("models", [])
-
-        installed_models = [
-            model.get("name", "")
-            for model in models
-        ]
-
-        model_available = any(
-            name == MODEL or name.startswith(MODEL + ":")
-            for name in installed_models
-        )
+        connection = get_db_connection()
+        connection.execute("SELECT 1").fetchone()
 
         return jsonify({
             "status": "success",
             "backend": "running",
-            "ollama": "running",
+            "database": "connected",
             "ai_model": MODEL,
-            "model_available": model_available,
-            "installed_models": installed_models
+            "ollama": "separate service"
         }), 200
 
-    except requests.exceptions.RequestException:
+    except Exception as error:
+        print("Health check error:", error)
 
         return jsonify({
             "status": "warning",
             "backend": "running",
-            "ollama": "not running",
-            "ai_model": MODEL,
-            "model_available": False
+            "database": "unavailable"
         }), 503
+
+    finally:
+        if connection:
+            connection.close()
+
 
 # ==========================================
 # TRACK ANALYSER API
 # ==========================================
-
 
 @app.route("/api/analytics", methods=["GET"])
 def get_analytics():
@@ -2490,93 +2076,35 @@ def get_analytics():
         user = get_logged_in_user(connection)
 
         if not user:
-            return jsonify({"error": "Please login first."}), 401
+            return unauthorized_response()
 
         user_id = user["user_id"]
-        cursor = connection.cursor()
 
-        # =====================================
-        # INTERVIEW DATABASE MIGRATION
-        # =====================================
-
-        existing_columns = {
-            row["name"]
-            for row in cursor.execute(
-                "PRAGMA table_info(interview_sessions)"
-            ).fetchall()
-        }
-
-        new_columns = {
-            "questions": "TEXT DEFAULT '[]'",
-            "answers": "TEXT DEFAULT '[]'",
-            "review": "TEXT DEFAULT '[]'",
-            "status": "TEXT DEFAULT 'completed'"
-        }
-
-        for column, definition in new_columns.items():
-            if column not in existing_columns:
-                cursor.execute(
-                    f"ALTER TABLE interview_sessions "
-                    f"ADD COLUMN {column} {definition}"
-                )
-
+        ensure_interview_columns(connection)
         connection.commit()
 
-        # =====================================
-        # MOCK TEST HISTORY
-        # =====================================
-
-        cursor.execute("""
-            SELECT
-                id,
-                user_id,
-                topic,
-                level,
-                score,
-                correct_answers,
-                total_questions,
-                answers,
-                created_at
-            FROM mock_attempts
-            WHERE user_id = ?
-            ORDER BY created_at ASC
-        """, (user_id,))
-
         mock_tests = [
-            dict(row) for row in cursor.fetchall()
+            dict(row) for row in connection.execute("""
+                SELECT
+                    id, user_id, topic, level, score,
+                    correct_answers, total_questions, answers, created_at
+            git diff -- Backend/app.py Backend/Mocktest.py    FROM mock_attempts
+                WHERE user_id = %s
+                ORDER BY created_at ASC
+            """, (user_id,)).fetchall()
         ]
-
-        # =====================================
-        # INTERVIEW HISTORY
-        # =====================================
-
-        cursor.execute("""
-            SELECT
-                interview_id,
-                category,
-                difficulty,
-                score,
-                feedback,
-                strengths,
-                improvements,
-                questions,
-                answers,
-                review,
-                status,
-                created_at
-            FROM interview_sessions
-            WHERE user_id = ?
-              AND status = 'completed'
-            ORDER BY created_at ASC
-        """, (user_id,))
 
         interviews = [
-            dict(row) for row in cursor.fetchall()
+            dict(row) for row in connection.execute("""
+                SELECT
+                    interview_id, category, difficulty, score,
+                    feedback, strengths, improvements, questions,
+                    answers, review, status, created_at
+                FROM interview_sessions
+                WHERE user_id = %s AND status = 'completed'
+                ORDER BY created_at ASC
+            """, (user_id,)).fetchall()
         ]
-
-        # =====================================
-        # TOPIC-WISE PERFORMANCE
-        # =====================================
 
         topics = {}
 
@@ -2585,10 +2113,7 @@ def get_analytics():
             score = float(item.get("score") or 0)
 
             if topic not in topics:
-                topics[topic] = {
-                    "total": 0,
-                    "attempts": 0
-                }
+                topics[topic] = {"total": 0, "attempts": 0}
 
             topics[topic]["total"] += score
             topics[topic]["attempts"] += 1
@@ -2596,17 +2121,11 @@ def get_analytics():
         topic_performance = [
             {
                 "topic": topic,
-                "average_score": round(
-                    data["total"] / data["attempts"]
-                ),
+                "average_score": round(data["total"] / data["attempts"]),
                 "attempts": data["attempts"]
             }
             for topic, data in topics.items()
         ]
-
-        # =====================================
-        # OVERALL ANALYTICS
-        # =====================================
 
         all_scores = [
             float(item.get("score") or 0)
@@ -2622,10 +2141,6 @@ def get_analytics():
 
         best_score = max(all_scores) if all_scores else 0
 
-        # =====================================
-        # RESPONSE
-        # =====================================
-
         return jsonify({
             "analytics": {
                 "mock_tests": mock_tests,
@@ -2639,11 +2154,10 @@ def get_analytics():
             }
         }), 200
 
-    except Exception as e:
-        print("Analytics error:", e)
-        return jsonify({
-            "error": "Unable to load analytics."
-        }), 500
+    except Exception as error:
+        connection.rollback()
+        print("Analytics error:", error)
+        return jsonify({"error": "Unable to load analytics."}), 500
 
     finally:
         connection.close()
@@ -2654,9 +2168,8 @@ def get_analytics():
 # ==========================================
 
 if __name__ == "__main__":
-
     app.run(
         host="0.0.0.0",
-        port=5000,
-        debug=True
+        port=int(os.getenv("PORT", 5000)),
+        debug=not IS_PRODUCTION
     )
