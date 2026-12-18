@@ -9,12 +9,22 @@ import requests
 from flask import Blueprint, jsonify, request, session
 
 from database import get_db_connection
+
+
+# -----------------------------------------
+# OPENROUTER CONFIGURATION
+# -----------------------------------------
+
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_MODEL = "openrouter/free"
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+
 mock_bp = Blueprint("mocktest", __name__)
 
 
+# -----------------------------------------
+# MOCK TEST SETTINGS
+# -----------------------------------------
 
 QUESTIONS_PER_LEVEL = 10
 TOTAL_LEVELS = 10
@@ -82,12 +92,17 @@ def login_required():
 def get_difficulty(level):
     if level <= 3:
         return "Easy"
+
     if level <= 7:
         return "Medium"
+
     return "Hard"
 
 
 def clean_json(content):
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("AI returned empty question content.")
+
     content = content.strip()
 
     content = re.sub(
@@ -105,7 +120,12 @@ def clean_json(content):
     if start == -1 or end == -1:
         raise ValueError("AI did not return valid JSON.")
 
-    return json.loads(content[start:end + 1])
+    try:
+        return json.loads(content[start:end + 1])
+    except json.JSONDecodeError as error:
+        raise ValueError(
+            f"AI returned invalid JSON: {error}"
+        ) from error
 
 
 def generate_questions(topic, level):
@@ -141,6 +161,7 @@ Return this exact JSON structure:
   ]
 }}
 """
+
     if not OPENROUTER_API_KEY:
         raise ValueError("OPENROUTER_API_KEY is not configured.")
 
@@ -156,7 +177,10 @@ Return this exact JSON structure:
             "messages": [
                 {
                     "role": "system",
-                    "content": "You are an accurate educational question generator. Return only valid JSON."
+                    "content": (
+                        "You are an accurate educational question "
+                        "generator. Return only valid JSON."
+                    )
                 },
                 {
                     "role": "user",
@@ -172,18 +196,39 @@ Return this exact JSON structure:
     response.raise_for_status()
 
     data = response.json()
-    content = data["choices"][0]["message"]["content"]
 
-    result = clean_json(content)
-    response.raise_for_status()
+    # OpenRouter response validation
+    choices = data.get("choices") or []
 
-    content = response.json()["message"]["content"]
+    if not choices:
+        raise ValueError(
+            f"OpenRouter returned no choices: "
+            f"{data.get('error', data)}"
+        )
+
+    message = choices[0].get("message") or {}
+    content = message.get("content")
+
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError(
+            "OpenRouter returned empty question content."
+        )
+
+    # Convert AI response into JSON
     result = clean_json(content)
+
+    if not isinstance(result, dict):
+        raise ValueError("AI returned an invalid question structure.")
+
     generated = result.get("questions", [])
+
+    if not isinstance(generated, list):
+        raise ValueError("AI returned an invalid questions list.")
 
     valid_questions = []
 
     for item in generated:
+
         if not isinstance(item, dict):
             continue
 
@@ -204,20 +249,24 @@ Return this exact JSON structure:
         ):
             continue
 
-        if answer not in options:
+        if not isinstance(answer, str) or answer not in options:
             continue
 
         valid_questions.append({
             "question": question.strip(),
             "options": options,
             "answer": answer,
-            "explanation": str(explanation)
+            "explanation": (
+                explanation.strip()
+                if isinstance(explanation, str)
+                else ""
+            )
         })
 
     if len(valid_questions) < QUESTIONS_PER_LEVEL:
         raise ValueError(
-            f"AI generated only {len(valid_questions)} valid questions. "
-            "Please try generating this level again."
+            f"AI generated only {len(valid_questions)} "
+            f"valid questions. Please try generating this level again."
         )
 
     return valid_questions[:QUESTIONS_PER_LEVEL]
@@ -349,6 +398,7 @@ def get_progress():
     result = {}
 
     with get_db() as db:
+
         for topic_item in TOPICS:
             topic = topic_item["name"]
             unlocked = get_unlocked_level(db, user_id, topic)
@@ -412,12 +462,16 @@ def start_test():
         return jsonify({"error": "Invalid level."}), 400
 
     try:
+
         with get_db() as db:
             unlocked = get_unlocked_level(db, user_id, topic)
 
             if level > unlocked:
                 return jsonify({
-                    "error": "This level is locked. Complete the previous level first."
+                    "error": (
+                        "This level is locked. "
+                        "Complete the previous level first."
+                    )
                 }), 403
 
             if level < unlocked:
@@ -426,7 +480,9 @@ def start_test():
                     "attempt_again": False
                 }), 403
 
-            best_score = get_best_score(db, user_id, topic, level)
+            best_score = get_best_score(
+                db, user_id, topic, level
+            )
 
             if best_score is not None and best_score >= PASS_MARK:
                 return jsonify({
@@ -462,24 +518,57 @@ def start_test():
             "level": level,
             "difficulty": get_difficulty(level),
             "total_questions": QUESTIONS_PER_LEVEL,
-            "questions": [public_question(row) for row in rows]
+            "questions": [
+                public_question(row) for row in rows
+            ]
         })
 
-    except requests.exceptions.ConnectionError:
+    except requests.exceptions.HTTPError as error:
+        print("OpenRouter HTTP error:", error)
+
+        if error.response is not None:
+            print("OpenRouter response:", error.response.text[:2000])
+
         return jsonify({
-            "error": "AI service is temporarily unreachable. Please try again."
+            "error": (
+                "AI service returned an error. "
+                "Please try again."
+            )
+        }), 502
+
+    except requests.exceptions.ConnectionError as error:
+        print("OpenRouter connection error:", error)
+
+        return jsonify({
+            "error": (
+                "AI service is temporarily unreachable. "
+                "Please try again."
+            )
         }), 503
 
     except requests.exceptions.Timeout:
         return jsonify({
-            "error": "Question generation took too long. Please try again."
+            "error": (
+                "Question generation took too long. "
+                "Please try again."
+            )
         }), 504
+
+    except requests.exceptions.RequestException as error:
+        print("OpenRouter request error:", error)
+
+        return jsonify({
+            "error": "AI service request failed. Please try again."
+        }), 502
 
     except Exception as error:
         print("Mock test generation error:", error)
 
         return jsonify({
-            "error": "Unable to start the mock test. Please try again."
+            "error": (
+                "Unable to start the mock test. "
+                "Please try again."
+            )
         }), 500
 
 
@@ -503,6 +592,7 @@ def submit_test():
         return jsonify({"error": "Invalid submission."}), 400
 
     try:
+
         with get_db() as db:
             test = db.execute(
                 """
@@ -526,12 +616,15 @@ def submit_test():
 
             if len(submitted_answers) != len(question_ids):
                 return jsonify({
-                    "error": "Please answer all questions before submitting."
+                    "error": (
+                        "Please answer all questions before submitting."
+                    )
                 }), 400
 
             answer_map = {}
 
             for item in submitted_answers:
+
                 if not isinstance(item, dict):
                     return jsonify({
                         "error": "Invalid answer format."
@@ -563,7 +656,9 @@ def submit_test():
                     "error": "Answers do not match this test."
                 }), 400
 
-            placeholders = ",".join("%s" for _ in question_ids)
+            placeholders = ",".join(
+                "%s" for _ in question_ids
+            )
 
             rows = db.execute(
                 f"""
@@ -618,10 +713,17 @@ def submit_test():
             topic = test["topic"]
             level = test["level"]
 
-            unlocked = get_unlocked_level(db, user_id, topic)
+            unlocked = get_unlocked_level(
+                db, user_id, topic
+            )
+
             new_unlocked = unlocked
 
-            if passed and level == unlocked and unlocked < TOTAL_LEVELS:
+            if (
+                passed
+                and level == unlocked
+                and unlocked < TOTAL_LEVELS
+            ):
                 new_unlocked = unlocked + 1
 
             db.execute(
@@ -671,7 +773,9 @@ def submit_test():
             )
 
             if updated.rowcount != 1:
-                raise RuntimeError("Test submission could not be completed.")
+                raise RuntimeError(
+                    "Test submission could not be completed."
+                )
 
             db.execute(
                 """
@@ -699,7 +803,10 @@ def submit_test():
             "message": (
                 "Congratulations! You passed this level."
                 if passed
-                else "You scored below 80%. You can attempt this level again."
+                else (
+                    "You scored below 80%. "
+                    "You can attempt this level again."
+                )
             ),
             "review": review
         })
