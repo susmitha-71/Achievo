@@ -9,7 +9,9 @@ import requests
 from flask import Blueprint, jsonify, request, session
 
 from database import get_db_connection
-
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_MODEL = "openrouter/free"
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 mock_bp = Blueprint("mocktest", __name__)
 
 OLLAMA_URL = os.getenv(
@@ -143,30 +145,40 @@ Return this exact JSON structure:
   ]
 }}
 """
+    if not OPENROUTER_API_KEY:
+        raise ValueError("OPENROUTER_API_KEY is not configured.")
 
     response = requests.post(
-        OLLAMA_URL,
+        OPENROUTER_URL,
+        headers={
+            "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+            "Content-Type": "application/json",
+            "X-Title": "Achievo"
+        },
         json={
-            "model": MODEL,
+            "model": OPENROUTER_MODEL,
             "messages": [
                 {
                     "role": "system",
-                    "content": "You are an accurate educational question generator."
+                    "content": "You are an accurate educational question generator. Return only valid JSON."
                 },
                 {
                     "role": "user",
                     "content": prompt
                 }
             ],
-            "format": "json",
-            "stream": False,
-            "options": {
-                "temperature": 0.3
-            }
+            "temperature": 0.3,
+            "max_tokens": 5000
         },
-        timeout=600
+        timeout=180
     )
 
+    response.raise_for_status()
+
+    data = response.json()
+    content = data["choices"][0]["message"]["content"]
+
+    result = clean_json(content)
     response.raise_for_status()
 
     content = response.json()["message"]["content"]
@@ -459,7 +471,7 @@ def start_test():
 
     except requests.exceptions.ConnectionError:
         return jsonify({
-            "error": "Ollama is not running or is unreachable."
+            "error": "AI service is temporarily unreachable. Please try again."
         }), 503
 
     except requests.exceptions.Timeout:
