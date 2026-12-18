@@ -36,7 +36,8 @@ app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
 
 allowed_origins = [
     "http://localhost:5173",
-    "http://127.0.0.1:5173"
+    "http://127.0.0.1:5173",
+    "https://achievo--143.vercel.app"
 ]
 
 configured_origins = os.getenv("CORS_ORIGINS", "")
