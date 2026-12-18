@@ -1,4 +1,7 @@
+
 Flask
 Flask-Cors
 requests
-gunicorngit
+gunicorn
+psycopg2-binary
+python-dotenv
